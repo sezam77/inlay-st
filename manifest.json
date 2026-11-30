@@ -1,0 +1,13 @@
+{
+    "display_name": "Inlay Stream",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "generate_interceptor": "inlayStreamInterceptor",
+    "js": "index.js",
+    "css": "style.css",
+    "author": "sezam77",
+    "version": "1.0.0",
+    "minimum_client_version": "1.19.0",
+    "homePage": ""
+}

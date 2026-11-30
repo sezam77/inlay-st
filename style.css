@@ -1,0 +1,183 @@
+/* Settings panel */
+.inlay-stream-settings h4 {
+    margin: 14px 0 4px;
+}
+
+.inlay-stream-settings .inlay-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    margin: 4px 0;
+}
+
+.inlay-stream-settings .inlay-label {
+    flex: 0 0 100%;
+    font-size: 0.9em;
+}
+
+.inlay-stream-settings .inlay-row > .text_pole,
+.inlay-stream-settings .inlay-row > textarea {
+    flex: 1 1 100%;
+    margin: 0;
+}
+
+.inlay-stream-settings .inlay-num {
+    width: 6em;
+    flex: 0 0 auto !important;
+}
+
+.inlay-stream-settings .inlay-size {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.inlay-stream-settings .inlay-hint {
+    display: block;
+    opacity: 0.75;
+    margin: 2px 0 6px;
+    line-height: 1.35;
+}
+
+.inlay-stream-settings .inlay-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 4px 0 8px;
+}
+
+.inlay-stream-settings .inlay-buttons .menu_button {
+    width: auto;
+    white-space: nowrap;
+    margin: 0;
+}
+
+.inlay-stream-settings .menu_button.disabled {
+    opacity: 0.5;
+    pointer-events: none;
+}
+
+.inlay-mono {
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.85em;
+}
+
+.inlay-pre {
+    max-height: 18em;
+    overflow: auto;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--black30a, rgba(0, 0, 0, 0.3));
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.8em;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    text-align: left;
+}
+
+.inlay-composed-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.inlay-composed-head .inlay-missing {
+    flex: 1;
+    color: var(--warning, #e6a23c);
+    font-size: 0.85em;
+}
+
+.inlay-profile {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px;
+    margin: 6px 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 8px;
+}
+
+.inlay-profile-head,
+.inlay-outfit {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+}
+
+.inlay-profile-head .text_pole {
+    flex: 1 1 0;
+    min-width: 0;
+    margin: 0;
+}
+
+.inlay-outfit [data-field="outfit-name"] {
+    flex: 0 0 8em;
+    margin: 0;
+}
+
+.inlay-outfit textarea {
+    flex: 1 1 auto;
+    margin: 0;
+}
+
+.inlay-profile .menu_button {
+    margin: 0;
+    flex: 0 0 auto;
+}
+
+.inlay-badge {
+    align-self: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.75em;
+    border: 1px solid var(--SmartThemeBorderColor);
+    opacity: 0.8;
+}
+
+.inlay-badge-user {
+    border-color: var(--SmartThemeQuoteColor);
+    color: var(--SmartThemeQuoteColor);
+    opacity: 1;
+}
+
+.inlay-review .inlay-warn {
+    color: var(--warning, #e6a23c);
+}
+
+/* In messages (DOMPurify prefixes message classes with "custom-") */
+.mes_text .custom-inlay-stream-action {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.9em;
+    line-height: 1;
+    color: var(--SmartThemeBodyColor);
+    background: var(--black50a, rgba(0, 0, 0, 0.5));
+    opacity: 0.8;
+}
+
+.mes_text .custom-inlay-stream-image .custom-inlay-stream-action {
+    opacity: 0;
+    transition: opacity 0.15s;
+}
+
+.mes_text .custom-inlay-stream-image:hover .custom-inlay-stream-action,
+.mes_text .custom-inlay-stream-action:focus-visible {
+    opacity: 0.85;
+}
+
+.mes_text .custom-inlay-stream-action:hover {
+    opacity: 1 !important;
+}
+
+@media (hover: none) {
+    .mes_text .custom-inlay-stream-image .custom-inlay-stream-action {
+        opacity: 0.7;
+    }
+}
