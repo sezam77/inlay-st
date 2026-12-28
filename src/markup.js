@@ -9,7 +9,7 @@
  * Differences from Lumiverse: SillyTavern keeps the tag itself in the stored message and the finished image in
  * `message.extra` (per swipe), so there are no baked HTML blocks to parse or restore here.
  */
-import { BLANK_CHARS, DEFAULT_OUTFIT, findProfileOutfit, splitOutfitName, trimBlank } from './settings.js';
+import { BLANK_CHARS, DEFAULT_OUTFIT, findProfileOutfit, mergeStreamLoras, splitOutfitName, STREAM_PERSONA_RULES, STREAM_POV_RULES, trimBlank } from './settings.js';
 
 const BLANK_RUN = new RegExp(`[${BLANK_CHARS}]+`, 'gu');
 
@@ -198,6 +198,28 @@ function withoutCountTags(tags) {
     return joinCsv(splitCsv(tags).filter((t) => !COUNT_TAG.test(matchKey(t))));
 }
 
+/** girl / boy / other from a profile's count tag (NovelAI character prompts start with one); "" when there is none. */
+function genderWord(tags) {
+    for (const t of splitCsv(tags)) {
+        const k = matchKey(t);
+        if (!COUNT_TAG.test(k)) continue;
+        if (/girl/u.test(k)) return 'girl';
+        if (/boy/u.test(k)) return 'boy';
+        if (/other/u.test(k)) return 'other';
+    }
+    return '';
+}
+
+/** Count tags for a set of characters: ["girl", "girl", "boy"] → "2girls, 1boy". */
+function countTagsFor(genders) {
+    const out = [];
+    for (const [word, plural] of [['girl', 'girls'], ['boy', 'boys'], ['other', 'others']]) {
+        const n = genders.filter((g) => g === word).length;
+        if (n) out.push(n === 1 ? `1${word}` : `${Math.min(n, 6)}${n > 6 ? '+' : ''}${plural}`);
+    }
+    return out;
+}
+
 export const COMPOSE_PARTS = ['quality', 'before', 'rating', 'artist', 'characters', 'character_tags', 'appearance', 'after', 'description'];
 const COMPOSE_PART = /\{(quality|before|rating|artist|characters|character_tags|appearance|after|description)\}/gu;
 
@@ -217,15 +239,33 @@ export function escapeTagParens(tag) {
     return tag.replace(/(?<!\\)\(/gu, '\\(').replace(/(?<!\\)\)/gu, '\\)');
 }
 
+/** Card LoRAs that apply to a picture: those for every image, then those whose character is in it (so these win). */
+function pictureLoras(cardLoras, pictured, profiles) {
+    // Names match as in tags: exact name or alias first, then the first word ("Mika Misono" = "Mika").
+    const known = [...profiles, ...pictured.filter((p) => !profiles.includes(p))];
+    const inPicture = (name) => {
+        const profile = findProfile(name, known);
+        return !!profile && pictured.includes(profile);
+    };
+    return [...cardLoras.filter((l) => !l.character), ...cardLoras.filter((l) => l.character && inPicture(l.character))].map(({ name, strength }) => ({ name, strength }));
+}
+
 /**
  * Builds the image prompt for one tag.
  * @param {{names: string[], tags: string}} tag
  * @param {ReturnType<import('./settings.js').defaultSettings>} settings
  * @param {object[]} profiles
- * @param {{userName?: string}} [options]
- * @returns {{prompt: string, negativePrompt: string, missingProfiles: string[], parts: Record<string, string>}}
+ * @param {object} [options]
+ * @param {string} [options.userName] The persona's name: left out of the picture (POV) unless `settings.personaProfiles` is on.
+ * @param {import('./backend.js').ImageTarget} [options.target] The image backend (default: a flat prompt as for ComfyUI).
+ * @param {import('./settings.js').CardLora[]} [options.cardLoras] LoRAs of the chat's character card(s), see `chatCardLoras`.
+ * @returns {{prompt: string, negativePrompt: string, missingProfiles: string[], parts: Record<string, string>, characters: string[], loras: import('./settings.js').StreamLora[]}}
+ * `characters`: NovelAI character prompts (empty for a flat prompt). `loras`: ComfyUI only.
  */
 export function composeStreamPrompt(tag, settings, profiles, options = {}) {
+    const novelai = options.target?.novelai === true;
+    // NovelAI V4+: appearances go into per-character prompts (V4 takes at most 6).
+    const captions = novelai && options.target?.characterCaptions === true && settings.novelaiCharacterPrompts;
     const split = splitDescription(tag.tags);
     const tags = splitCsv(split.tags);
     const ratings = new Set(splitCsv(settings.ratingTags).map(matchKey));
@@ -241,17 +281,37 @@ export function composeStreamPrompt(tag, settings, profiles, options = {}) {
     const characterParts = [];
     const characterTags = [];
     const appearances = [];
+    const characters = [];
+    const genders = [];
+    const pictured = [];
     const outfitSlot = settings.characterTemplate.includes('{outfit}');
+    const naiOutfitSlot = settings.novelaiCharacterTemplate.includes('{outfit}');
     for (const name of tag.names) {
-        // POV: the user is the camera; their appearance never goes into the picture.
-        if (options.userName && (isUserName(name, options.userName) || isUserName(splitOutfitName(name).name, options.userName))) continue;
+        // POV: the user is the camera; their appearance never goes into the picture (unless persona profiles are on).
+        if (!settings.personaProfiles && options.userName && (isUserName(name, options.userName) || isUserName(splitOutfitName(name).name, options.userName))) continue;
         const { profile, outfitTags, unknownOutfit } = resolveCharacter(name, profiles);
+        pictured.push(profile ?? { name: splitOutfitName(name).name, aliases: [] });
         if (!profile || (!profile.tags && !profile.tag && !outfitTags)) {
             missing.push(name);
             continue;
         }
         // An outfit the profile doesn't have yet: body only (no wrong clothes), and it's reported.
         if (unknownOutfit) missing.push(name);
+        if (captions) {
+            if (characters.length >= 6) continue;
+            // The count tag becomes the leading girl / boy / other; the base prompt carries the picture's counts.
+            const gender = genderWord(profile.tags);
+            const naiBody = withoutCountTags(profile.tags);
+            genders.push(gender);
+            const filled = settings.novelaiCharacterTemplate
+                .replace(/\{gender\}/gu, gender)
+                .replace(/\{name\}/gu, profile.name)
+                .replace(/\{tag\}/gu, profile.tag)
+                .replace(/\{tags\}/gu, naiOutfitSlot ? naiBody : joinCsv([naiBody, outfitTags].filter(Boolean)))
+                .replace(/\{outfit\}/gu, outfitTags);
+            characters.push(joinCsv(dedupeTags(splitCsv(filled))));
+            continue;
+        }
         const body = sceneCounts ? withoutCountTags(profile.tags) : profile.tags;
         const look = joinCsv([body, outfitTags].filter(Boolean));
         if (profile.tag) characterTags.push(profile.tag);
@@ -266,7 +326,8 @@ export function composeStreamPrompt(tag, settings, profiles, options = {}) {
     }
     const parts = {
         quality: settings.qualityTags.trim(),
-        before: joinCsv(before),
+        // Character prompts carry no count tag; without counts in the scene, the base prompt gets them from the profiles.
+        before: joinCsv(captions && !sceneCounts ? [...before, ...countTagsFor(genders)] : before),
         rating,
         artist: settings.artistTags.trim(),
         characters: joinCsv(characterParts),
@@ -280,7 +341,8 @@ export function composeStreamPrompt(tag, settings, profiles, options = {}) {
     const filled = settings.composeTemplate.replace(COMPOSE_PART, (_m, key) => (key === 'description' ? DESC : parts[key]));
     // Drop empty parts: split on commas (weights like "(a, b:0.8)" rejoin unchanged), keep everything non-empty.
     let pieces = dedupeTags(filled.split(',').map(trimBlank).filter(Boolean));
-    if (settings.escapeParentheses) pieces = pieces.map(escapeTagParens);
+    // NovelAI reads parentheses literally ({} / [] / "1.2::" are its weights): escaping would send the backslashes.
+    if (settings.escapeParentheses && !novelai) pieces = pieces.map(escapeTagParens);
     let prompt = pieces.join(', ');
     if (prompt.includes(DESC)) {
         prompt = parts.description
@@ -290,7 +352,8 @@ export function composeStreamPrompt(tag, settings, profiles, options = {}) {
         // A template without {description}: the sentences still reach the image model, after the tags.
         prompt = `${prompt.replace(/[\s.,]+$/u, '')}. ${parts.description}`;
     }
-    return { prompt: prompt.trim(), negativePrompt: settings.negativePrompt.trim(), missingProfiles: missing, parts };
+    const loras = options.target?.loras === false ? [] : mergeStreamLoras(settings.loras, pictureLoras(options.cardLoras ?? [], pictured, profiles));
+    return { prompt: prompt.trim(), negativePrompt: settings.negativePrompt.trim(), missingProfiles: missing, parts, characters, loras };
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -311,16 +374,23 @@ function actionButton(action, key, icon, title) {
     return `<span class="inlay-stream-action fa-solid ${icon}" data-inlay-action="${action}" data-inlay-key="${escapeTagAttribute(key)}" title="${escapeHtml(title)}" role="button" tabindex="0"></span>`;
 }
 
-/** A finished illustration. */
-export function renderStreamImage({ key, url, width, height, prompt }) {
+/** Size shared by a finished image and its placeholder, so the text below doesn't jump when the image arrives. */
+function streamImageLayout(width, height) {
     const w = Math.max(1, Math.round(width) || 832);
     const h = Math.max(1, Math.round(height) || 1216);
     const ratio = `${w}/${h}`;
+    return { w, h, ratio, frame: `position:relative;width:min(var(--inlay-stream-width,100%),calc(min(900px,80vh)*${ratio}));max-width:100%;aspect-ratio:${ratio};overflow:hidden;border-radius:8px;` };
+}
+
+/** A finished illustration. */
+export function renderStreamImage({ key, url, width, height, prompt }) {
+    const { w, h, ratio, frame } = streamImageLayout(width, height);
     return (
         `<div class="inlay-stream-image" data-inlay-stream="image" style="display:flex;justify-content:center;margin:10px 0;width:100%;">` +
-        `<span class="inlay-stream-frame" style="position:relative;display:block;width:min(var(--inlay-stream-width,100%),calc(min(900px,80vh)*${ratio}));max-width:100%;aspect-ratio:${ratio};overflow:hidden;border-radius:8px;">` +
+        `<span class="inlay-stream-frame" style="${frame}display:block;">` +
         `<a href="${escapeHtml(url)}" target="_blank"><img class="inlay-stream-img" src="${escapeHtml(url)}" width="${w}" height="${h}" alt="Illustration" title="${escapeHtml(prompt)}" loading="lazy" decoding="async"` +
         ` style="display:block;width:100%;height:auto;max-width:100%;max-height:none;margin:0;aspect-ratio:${ratio};object-fit:contain;border-radius:8px;"/></a>` +
+        (prompt ? actionButton('copy', key, 'fa-copy', 'Copy the prompt') : '') +
         actionButton('reroll', key, 'fa-rotate', 'Render this illustration again') +
         `</span></div>`
     );
@@ -335,20 +405,22 @@ const PLACEHOLDER_TEXT = {
 };
 
 /**
- * A placeholder over a tag.
+ * A placeholder over a tag. While a picture is on its way (queued / rendering / review) it has the finished image's exact
+ * size; failed and missing ones stay a compact box.
  * @param {'queued'|'rendering'|'review'|'failed'|'missing'} state
  */
 export function renderPlaceholder(state, key, names, detail = '', width = 832, height = 1216) {
-    const ratio = `${Math.max(1, width)}/${Math.max(1, height)}`;
+    const { ratio, frame } = streamImageLayout(width, height);
     const who = names.length ? ` \u00B7 ${names.join(', ')}` : '';
     const tone = state === 'failed' ? '#ef7f86' : 'var(--SmartThemeEmColor,#bca98c)';
     const info = detail ? `<br><small style="opacity:.75;">${escapeHtml(detail.slice(0, 200))}</small>` : '';
     const active = state === 'queued' || state === 'rendering' || state === 'review';
     const spinner = state === 'rendering' ? '<span class="fa-solid fa-spinner fa-spin" style="margin-right:.5em;"></span>' : '';
     const button = active ? actionButton('cancel', key, 'fa-xmark', 'Cancel this illustration') : actionButton('render', key, 'fa-rotate', 'Render this illustration');
+    const box = active ? frame : `position:relative;width:min(var(--inlay-stream-width,100%),calc(min(420px,45vh)*${ratio}));max-width:100%;min-height:56px;border-radius:8px;`;
     return (
         `<div class="inlay-stream-placeholder" data-inlay-stream="${state}" style="display:flex;justify-content:center;margin:10px 0;width:100%;">` +
-        `<span class="inlay-stream-frame" style="position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;width:min(var(--inlay-stream-width,100%),calc(min(420px,45vh)*${ratio}));max-width:100%;aspect-ratio:${active ? ratio : 'auto'};min-height:56px;padding:12px 28px;box-sizing:border-box;border:1px dashed ${tone};border-radius:8px;color:${tone};font-size:.85em;background:color-mix(in srgb,${tone} 7%,transparent);">` +
+        `<span class="inlay-stream-frame" style="${box}display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:12px 28px;box-sizing:border-box;border:1px dashed ${tone};color:${tone};font-size:.85em;background:color-mix(in srgb,${tone} 7%,transparent);">` +
         `<span>${spinner}${escapeHtml(PLACEHOLDER_TEXT[state] + who)}${info}</span>${button}</span></div>`
     );
 }
@@ -359,7 +431,8 @@ export function renderPlaceholder(state, key, names, detail = '', width = 832, h
  * @param {object[]} profiles
  */
 export function renderInstruction(settings, profiles, userName = '') {
-    const shown = userName ? profiles.filter((p) => !isUserName(p.name, userName)) : profiles;
+    // POV mode: the persona is never profiled, so it is not listed (an old persona profile would only confuse the model).
+    const shown = userName && !settings.personaProfiles ? profiles.filter((p) => !isUserName(p.name, userName)) : profiles;
     const withOutfits = shown.some((p) => p.outfits.length);
     const known = shown.length
         ? shown
@@ -373,7 +446,9 @@ export function renderInstruction(settings, profiles, userName = '') {
             .join(settings.knownWithTags || withOutfits ? '; ' : ', ')
         : 'none yet';
     const ratings = splitCsv(settings.ratingTags).join(', ') || 'sfw, nsfw';
+    // Only where the instruction has the placeholder: nothing is added to an instruction without one.
     return settings.instruction
+        .replace(/\{\{persona_rules\}\}/gu, settings.personaProfiles ? STREAM_PERSONA_RULES : STREAM_POV_RULES)
         .replace(/\{\{known_characters\}\}/gu, known)
         .replace(/\{\{rating_tags\}\}/gu, ratings)
         .replace(/\{\{max_images\}\}/gu, String(settings.maxImagesPerReply))

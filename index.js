@@ -16,7 +16,7 @@
  * - MESSAGE_RECEIVED: profiles are removed from the stored reply; dropped / cancelled tags too.
  * - Stop / swipe / regenerate / delete / chat change cancel the unfinished images of that reply.
  */
-import { blankToSpace, mergeModelProfiles, MODULE, normalizeProfiles, normalizeSettings, STREAM_PLACEHOLDER } from './src/settings.js';
+import { blankToSpace, chatCardLoras, mergeModelProfiles, MODULE, normalizeCardLoras, normalizeProfiles, normalizeSettings, STREAM_PLACEHOLDER } from './src/settings.js';
 import {
     composeStreamPrompt,
     findImageTags,
@@ -30,8 +30,8 @@ import {
     renderStreamImage,
     stripProfiles,
 } from './src/markup.js';
-import { generateImage } from './src/backend.js';
-import { initSettingsUi, refreshProfiles, reviewPrompt, updateComposed } from './src/ui.js';
+import { generateImage, imageSize, imageTarget } from './src/backend.js';
+import { copyText, initSettingsUi, inspectorAppended, refreshCards, refreshProfiles, reviewPrompt, updateComposed } from './src/ui.js';
 
 const ctx = () => SillyTavern.getContext();
 const LOG = '[Inlay Stream]';
@@ -45,6 +45,7 @@ const MARK_END = '⁤⁣⁤';
 const MARKED = /⁣⁤⁣([\s\S]*?)⁤⁣⁤/g;
 const SKIP_TYPES = new Set(['quiet', 'impersonate']);
 const ACTIVE = new Set(['queued', 'review', 'rendering']);
+const INSPECTOR_LIMIT = 40;
 
 /* ------------------------------------------------------------------------------------------------
  * Settings and profiles
@@ -88,6 +89,42 @@ function currentInstruction() {
     return c.substituteParams(renderInstruction(settings(), getProfiles(), userName()));
 }
 
+/** The open chat's character card(s) with their LoRAs; a group chat has several. */
+function getCards() {
+    const c = ctx();
+    const group = c.groupId ? c.groups?.find((g) => String(g.id) === String(c.groupId)) : null;
+    const avatars = group ? group.members ?? [] : [c.characters?.[c.characterId]?.avatar].filter(Boolean);
+    const all = settings().cardLoras;
+    return avatars.map((avatar) => ({
+        avatar,
+        name: c.characters?.find((x) => x.avatar === avatar)?.name ?? '',
+        loras: Object.hasOwn(all, avatar) ? all[avatar] : [],
+    }));
+}
+
+function setCardLoras(avatar, list) {
+    const loras = normalizeCardLoras(list);
+    const all = settings().cardLoras;
+    if (loras.length) all[avatar] = loras;
+    else delete all[avatar];
+    saveSettings();
+}
+
+/** SillyTavern identifies a card by its avatar file, which changes when the character is renamed. */
+function onCharacterRenamed(oldAvatar, newAvatar) {
+    const all = settings().cardLoras;
+    if (Object.hasOwn(all, oldAvatar)) {
+        setCardLoras(newAvatar, all[oldAvatar]);
+        setCardLoras(oldAvatar, []);
+    }
+}
+
+/** A new card may get the deleted one's file name: it must not inherit its LoRAs. */
+function onCharacterDeleted(data) {
+    const avatar = data?.character?.avatar;
+    if (avatar && Object.hasOwn(settings().cardLoras, avatar)) setCardLoras(avatar, []);
+}
+
 /* ------------------------------------------------------------------------------------------------
  * State
  * ---------------------------------------------------------------------------------------------- */
@@ -128,6 +165,8 @@ let gen = null;
 /** @type {Job[]} */
 let jobs = [];
 let queue = Promise.resolve();
+/** Prompt inspector: the last image requests, newest first (memory only). */
+const inspectorEntries = [];
 /** Instruction for the current generation (for the placeholder); set by the interceptor. */
 let pendingInstruction = '';
 
@@ -191,11 +230,11 @@ function profileSeenKey(p) {
     return `${p.name} ${p.outfit}`.toLowerCase();
 }
 
-/** Merges profiles the model just wrote into the chat's list (a profile for the user is skipped). */
+/** Merges profiles the model just wrote into the chat's list (the user's own is skipped unless persona profiles are on). */
 function storeProfiles(g, found) {
     for (const p of found) g.seenProfiles.add(profileSeenKey(p));
     const name = userName();
-    const fresh = name ? found.filter((p) => !isUserName(p.name, name)) : found;
+    const fresh = name && !settings().personaProfiles ? found.filter((p) => !isUserName(p.name, name)) : found;
     if (!fresh.length || !hasChat()) return;
     const items = fresh.map((p) => ({ name: p.name, aliases: p.aliases, tag: p.tag, tags: p.tags, outfit: p.outfit }));
     setProfiles(mergeModelProfiles(getProfiles(), items));
@@ -210,7 +249,6 @@ function storeProfiles(g, found) {
 function startJob(owner, tag, { manual = false } = {}) {
     const previous = latestJob(owner.message, owner.swipeId, tag.key);
     if (previous) cancelJob(previous, 'replaced');
-    const s = settings();
     /** @type {Job} */
     const job = {
         key: tag.key,
@@ -223,8 +261,7 @@ function startJob(owner, tag, { manual = false } = {}) {
         error: '',
         abort: new AbortController(),
         manual,
-        width: s.width,
-        height: s.height,
+        ...imageSize(settings()),
     };
     jobs.push(job);
     prune();
@@ -233,35 +270,77 @@ function startJob(owner, tag, { manual = false } = {}) {
     return job;
 }
 
+/** Hover text of a finished image: the base prompt, then each NovelAI character prompt. */
+function promptTitle({ prompt, characters }) {
+    return [prompt, ...characters.map((c, i) => `Character ${i + 1}: ${c}`)].join('\n');
+}
+
+/** Everything the image backend needs for one tag, with the open chat's profiles and card LoRAs. */
+function composeRequest(tag, s) {
+    const composed = composeStreamPrompt(tag, s, getProfiles(), { userName: userName(), target: imageTarget(s), cardLoras: chatCardLoras(getCards()) });
+    const clean = (value) => (s.blankToSpace ? blankToSpace(value) : value);
+    return {
+        prompt: clean(composed.prompt),
+        negativePrompt: clean(composed.negativePrompt),
+        characters: composed.characters.map(clean),
+        loras: composed.loras,
+        missingProfiles: composed.missingProfiles,
+        ...imageSize(s),
+    };
+}
+
+/** Sends a composed request to the image backend and records it for the prompt inspector. */
+async function renderImage(s, request, purpose, tag) {
+    const { prompt, negativePrompt, characters, loras, missingProfiles, width, height } = request;
+    const started = Date.now();
+    const entry = { at: new Date().toISOString(), purpose, tag: tag.raw, backend: s.backend, prompt, negativePrompt, characters, loras, missingProfiles, width, height, model: '', seed: '', url: '', error: '' };
+    console.info(LOG, 'Rendering', { tag: tag.raw, prompt, negativePrompt, characters, loras, missingProfiles });
+    try {
+        const result = await generateImage(s.backend, request);
+        Object.assign(entry, result);
+        return result;
+    } catch (error) {
+        entry.error = String(error?.message ?? error);
+        throw error;
+    } finally {
+        if (settings().inspectorEnabled) {
+            entry.durationMs = Date.now() - started;
+            inspectorEntries.unshift(entry);
+            inspectorEntries.length = Math.min(inspectorEntries.length, INSPECTOR_LIMIT);
+            inspectorAppended();
+        }
+    }
+}
+
 async function runJob(job) {
     if (job.state === 'cancelled') return afterJob(job);
-    const s = settings();
-    const composed = composeStreamPrompt(job.tag, s, getProfiles(), { userName: userName() });
-    if (composed.missingProfiles.length) console.warn(LOG, `No profile for ${composed.missingProfiles.join(', ')}; rendering without their appearance.`);
-    let prompt = s.blankToSpace ? blankToSpace(composed.prompt) : composed.prompt;
-    let negativePrompt = s.blankToSpace ? blankToSpace(composed.negativePrompt) : composed.negativePrompt;
-    job.width = s.width;
-    job.height = s.height;
+    // A copy: switching settings profiles meanwhile must not mix two setups in one image.
+    const s = { ...settings() };
+    const request = { ...composeRequest(job.tag, s), signal: job.abort.signal };
+    const { missingProfiles } = request;
+    if (missingProfiles.length) console.warn(LOG, `No profile for ${missingProfiles.join(', ')}; rendering without their appearance.`);
+    job.width = request.width;
+    job.height = request.height;
     try {
         if (s.reviewPrompts) {
             job.state = 'review';
             rerender(job);
-            const decision = await reviewPrompt({ prompt, negativePrompt, tag: job.tag.raw, missing: composed.missingProfiles }, job.abort.signal);
+            const decision = await reviewPrompt({ ...request, tag: job.tag.raw }, job.abort.signal);
             if (job.state === 'cancelled') return afterJob(job);
             if (decision.action === 'skip') {
                 job.state = 'cancelled';
                 job.error = 'Skipped in review.';
                 return afterJob(job);
             }
-            prompt = decision.prompt || prompt;
-            negativePrompt = decision.negativePrompt;
+            request.prompt = decision.prompt || request.prompt;
+            request.negativePrompt = decision.negativePrompt;
+            request.characters = decision.characters;
         }
         job.state = 'rendering';
         rerender(job);
-        console.info(LOG, 'Rendering', { tag: job.tag.raw, prompt, negativePrompt, missingProfiles: composed.missingProfiles });
-        const url = await generateImage(s.backend, { prompt, negativePrompt, width: s.width, height: s.height, signal: job.abort.signal });
+        const { url } = await renderImage(s, request, 'stream', job.tag);
         if (job.state !== 'rendering') return afterJob(job);
-        job.result = { url, width: s.width, height: s.height, prompt };
+        job.result = { url, width: request.width, height: request.height, prompt: promptTitle(request) };
         job.state = 'done';
     } catch (error) {
         if (job.state === 'cancelled' || error?.name === 'AbortError') {
@@ -494,6 +573,7 @@ function onChatChanged() {
     jobs = [];
     gen = null;
     refreshProfiles();
+    refreshCards();
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -514,11 +594,9 @@ function slot(html) {
 
 function displayFor(message, tag, streamingThis) {
     if (streamingThis && gen.overCap.has(tag.key)) return '';
-    const s = settings();
     const swipeId = swipeOf(message);
     const job = message ? latestJob(message, swipeId, tag.key) : null;
-    const w = job?.width ?? s.width;
-    const h = job?.height ?? s.height;
+    const { width: w, height: h } = job ?? imageSize(settings());
     if (job && ACTIVE.has(job.state)) return renderPlaceholder(job.state, tag.key, tag.names, '', w, h);
     const stored = storedImage(message, tag.key);
     if (stored) return renderStreamImage({ key: tag.key, ...stored });
@@ -552,7 +630,7 @@ function afterMarkdownHook(mes) {
     return mes.replace(/<p>\s*(INLAYSLOT[0-9a-z]+X)\s*<\/p>/gu, fill).replace(/(INLAYSLOT[0-9a-z]+X)/gu, fill);
 }
 
-/** Render / reroll / cancel buttons on placeholders and images. */
+/** Render / reroll / cancel / copy buttons on placeholders and images. */
 function onChatClick(event) {
     const button = event.target.closest?.('.custom-inlay-stream-action');
     if (!button) return;
@@ -573,6 +651,7 @@ function onChatClick(event) {
         }
         return;
     }
+    if (action === 'copy') return copyText((storedImage(message, key) ?? latestJob(message, swipeId, key)?.result)?.prompt ?? '');
     if (gen && gen.streaming && gen.message === message) return toastr.info('Wait until the reply has finished.');
     const tag = findImageTags(message.mes).find((t) => t.key === key);
     if (!tag) return toastr.warning('That tag is no longer in the message.');
@@ -646,10 +725,11 @@ function onTextCompletionPromptReady(data) {
  * Init
  * ---------------------------------------------------------------------------------------------- */
 
-async function testRender(prompt, negativePrompt) {
-    const s = settings();
-    const controller = new AbortController();
-    return generateImage(s.backend, { prompt, negativePrompt, width: s.width, height: s.height, signal: controller.signal });
+async function testRender(tag) {
+    const s = { ...settings() };
+    const request = { ...composeRequest(tag, s), signal: new AbortController().signal };
+    const { url } = await renderImage(s, request, 'test', tag);
+    return { url, prompt: promptTitle(request) };
 }
 
 (function init() {
@@ -674,11 +754,18 @@ async function testRender(prompt, negativePrompt) {
     eventSource.on(eventTypes.MESSAGE_SWIPE_DELETED, onSwipeDeleted);
     eventSource.on(eventTypes.MESSAGE_DELETED, onMessageDeleted);
     eventSource.on(eventTypes.CHAT_CHANGED, onChatChanged);
+    eventSource.on(eventTypes.GROUP_UPDATED, refreshCards);
+    eventSource.on(eventTypes.CHARACTER_RENAMED, onCharacterRenamed);
+    eventSource.on(eventTypes.CHARACTER_DELETED, onCharacterDeleted);
     eventSource.on(eventTypes.CHAT_COMPLETION_PROMPT_READY, onChatCompletionPromptReady);
     eventSource.on(eventTypes.GENERATE_AFTER_COMBINE_PROMPTS, onTextCompletionPromptReady);
     document.getElementById('chat')?.addEventListener('click', onChatClick, true);
 
-    initSettingsUi({ settings, saveSettings, getProfiles, setProfiles, hasChat, instructionPreview: currentInstruction, testRender });
+    initSettingsUi({
+        settings, saveSettings, getProfiles, setProfiles, hasChat, testRender, composeRequest, getCards, setCardLoras,
+        instructionPreview: currentInstruction,
+        inspectorEntries,
+    });
     updateComposed();
     console.info(LOG, 'Loaded.');
 })();

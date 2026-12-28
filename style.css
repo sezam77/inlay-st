@@ -143,8 +143,81 @@
     opacity: 1;
 }
 
-.inlay-review .inlay-warn {
+.inlay-review .inlay-warn,
+.inlay-inspector .inlay-warn,
+.inlay-stream-settings .inlay-warn {
     color: var(--warning, #e6a23c);
+}
+
+.inlay-preset-row,
+.inlay-lora {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 4px 0;
+}
+
+.inlay-preset-row .text_pole,
+.inlay-lora .text_pole {
+    flex: 1 1 0;
+    min-width: 0;
+    margin: 0;
+}
+
+.inlay-lora [data-lora="name"] {
+    flex-grow: 2;
+}
+
+.inlay-lora [data-lora="strength"] {
+    flex: 0 0 5em;
+}
+
+.inlay-lora .menu_button {
+    margin: 0;
+    flex: 0 0 auto;
+}
+
+.inlay-card {
+    margin-top: 10px;
+}
+
+.inlay-inspector-entry {
+    padding: 6px 8px;
+    margin: 6px 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 8px;
+    text-align: left;
+}
+
+.inlay-inspector-entry summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+}
+
+.inlay-inspector-entry summary .menu_button {
+    margin: 0;
+}
+
+.inlay-inspector-entry summary small,
+.inlay-inspector-entry .inlay-badge {
+    flex: 0 0 auto;
+}
+
+.inlay-inspector-prompt {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.inlay-review .inlay-hint,
+.inlay-inspector .inlay-hint {
+    display: block;
+    opacity: 0.75;
+    margin: 4px 0;
 }
 
 /* In messages (DOMPurify prefixes message classes with "custom-") */
@@ -160,6 +233,10 @@
     color: var(--SmartThemeBodyColor);
     background: var(--black50a, rgba(0, 0, 0, 0.5));
     opacity: 0.8;
+}
+
+.mes_text .custom-inlay-stream-action[data-inlay-action="copy"] {
+    right: 38px;
 }
 
 .mes_text .custom-inlay-stream-image .custom-inlay-stream-action {
